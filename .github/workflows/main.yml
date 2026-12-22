@@ -75,25 +75,21 @@ jobs:
           '@ | Set-Content -Path "README.md" -Encoding UTF8
 
           @'
-          //! Windows 10 Rounded Corners via Simulated Overlay Windows
+          //! Windows 10 Rounded Corners via Lightweight Simulated Corner Windows
           //!
-          //! Creates a lightweight, click-through layered overlay ("simulated") window
-          //! aligned to every eligible top-level window on Windows 10. Each simulated
-          //! window renders smooth, anti-aliased rounded corner masks and a subtle
-          //! border directly above its target window using `UpdateLayeredWindow`.
+          //! Instead of allocating full-window 1920x1080 overlay bitmaps (slow) or
+          //! calling GetPixel on every frame (causes GPU-to-CPU stalls), this version
+          //! places 4 tiny click-through layered overlay windows (e.g. 14x14 px each)
+          //! at the four corners of each eligible window.
+          //!
+          //! Performance characteristics:
+          //!   - Moving a window: only repositions 4 tiny cached corner HWNDs (zero redraw).
+          //!   - Resizing a window: repositions the 4 cached corner HWNDs (zero bitmap realloc).
+          //!   - Idle CPU usage: 0% (uses blocking GetMessageW + 500ms cleanup timer).
+          //!   - Zero GetPixel calls during dragging or timer ticks.
           //!
           //! Usage:
-          //!   win10-rounded-corners.exe [--radius 10] [--clip] [--border-width 1.0] [--border-alpha 115]
-          //!
-          //! Modes:
-          //!   - Default (Simulated Overlay): Samples the backdrop color behind each
-          //!     corner and draws anti-aliased rounded corner caps + a smooth border
-          //!     using a click-through layered window.
-          //!   - Hybrid (--clip): Also clips the real window's corners with
-          //!     `SetWindowRgn(CreateRoundRectRgn)` and draws the simulated anti-aliased
-          //!     border directly over the clipped edge so corners look razor-sharp
-          //!     without jagged aliasing. On exit (Ctrl+C), all clipped windows are
-          //!     restored automatically.
+          //!   win10-rounded-corners.exe [--radius 10] [--clip] [--border-width 1.0] [--border-alpha 115] [--corner-color R,G,B]
 
           #![windows_subsystem = "console"]
 
@@ -124,20 +120,20 @@ jobs:
           };
           use windows::Win32::UI::WindowsAndMessaging::{
               CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-              GetWindow, GetWindowLongW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PeekMessageW,
+              GetMessageW, GetWindow, GetWindowLongW, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
               PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowPos, TranslateMessage,
               UpdateLayeredWindow, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
               EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-              EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW,
-              PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, ULW_ALPHA,
-              WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_DESTROY, WM_QUIT, WM_TIMER,
-              WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-              WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+              EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
+              HWND_TOP, MSG, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+              SWP_SHOWWINDOW, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
+              WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+              WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
           };
 
           const OVERLAY_CLASS_NAME: PCWSTR = w!("Win10RoundedCornerOverlayClass");
-          const TIMER_SYNC_ID: usize = 1;
-          const TIMER_SYNC_MS: u32 = 33; // ~30 Hz fallback sync for Z-order and backdrop sampling
+          const TIMER_CLEANUP_ID: usize = 1;
+          const TIMER_CLEANUP_MS: u32 = 500; // Lightweight discovery/pruning timer only
 
           static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -148,6 +144,7 @@ jobs:
               border_rgb: (u8, u8, u8),
               border_alpha: u8,
               use_clip_region: bool,
+              fixed_corner_rgb: Option<(u8, u8, u8)>,
           }
 
           impl Default for Config {
@@ -158,12 +155,21 @@ jobs:
                       border_rgb: (140, 140, 150),
                       border_alpha: 115,
                       use_clip_region: false,
+                      fixed_corner_rgb: None,
                   }
               }
           }
 
+          impl Config {
+              /// Size of each tiny square corner overlay window in pixels.
+              fn corner_size(&self) -> i32 {
+                  (self.radius + self.border_width + 2.0).ceil() as i32
+              }
+          }
+
           struct TrackedWindow {
-              overlay: HWND,
+              /// Four tiny corner overlays: [top-left, top-right, bottom-left, bottom-right]
+              corners: [HWND; 4],
               last_rect: RECT,
               last_corner_colors: [COLORREF; 4],
               clipped: bool,
@@ -176,10 +182,21 @@ jobs:
               main_hwnd: HWND,
           }
 
-          // Safety: AppState is strictly protected by a Mutex and accessed on the UI thread.
           unsafe impl Send for AppState {}
 
           static APP_STATE: Mutex<Option<AppState>> = Mutex::new(None);
+
+          fn parse_rgb(s: &str) -> Option<(u8, u8, u8)> {
+              let parts: Vec<&str> = s.split(',').collect();
+              if parts.len() != 3 {
+                  return None;
+              }
+              Some((
+                  parts[0].trim().parse().ok()?,
+                  parts[1].trim().parse().ok()?,
+                  parts[2].trim().parse().ok()?,
+              ))
+          }
 
           fn parse_args() -> Config {
               let mut cfg = Config::default();
@@ -211,15 +228,24 @@ jobs:
                               i += 1;
                           }
                       }
+                      "--corner-color" => {
+                          if let Some(val) = args.get(i + 1) {
+                              if let Some(rgb) = parse_rgb(val) {
+                                  cfg.fixed_corner_rgb = Some(rgb);
+                              }
+                              i += 1;
+                          }
+                      }
                       "--clip" => {
                           cfg.use_clip_region = true;
                       }
                       "--help" | "-h" => {
                           println!("win10-rounded-corners [OPTIONS]");
-                          println!("  --radius, -r <px>          Corner radius in pixels (default: 10)");
-                          println!("  --border-width, -w <px>    Anti-aliased border width (default: 1.0)");
-                          println!("  --border-alpha, -a <0-255> Border opacity (default: 115)");
-                          println!("  --clip                     Hybrid mode: also clip target via SetWindowRgn");
+                          println!("  --radius, -r <px>           Corner radius in pixels (default: 10)");
+                          println!("  --border-width, -w <px>     Anti-aliased border width (default: 1.0)");
+                          println!("  --border-alpha, -a <0-255>  Border opacity (default: 115)");
+                          println!("  --corner-color <R,G,B>      Fixed corner cap color (disables GetPixel completely)");
+                          println!("  --clip                      Hybrid mode: clip target via SetWindowRgn + smooth corner borders");
                           std::process::exit(0);
                       }
                       _ => {}
@@ -319,11 +345,7 @@ jobs:
                   let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
                   let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
 
-                  // Ignore child windows, tool windows, and non-framed popups
-                  if (style & WS_CHILD.0) != 0 {
-                      return false;
-                  }
-                  if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                  if (style & WS_CHILD.0) != 0 || (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
                       return false;
                   }
                   if (style & WS_CAPTION.0) != WS_CAPTION.0 {
@@ -358,18 +380,38 @@ jobs:
               false
           }
 
-          /// Samples the pixel just outside each of the four corners so the simulated
-          /// overlay window can blend square corners cleanly into whatever is behind them.
-          fn sample_corner_colors(rect: &RECT) -> [COLORREF; 4] {
-              let mut colors = [COLORREF(0x00202020); 4];
+          fn rgb_to_colorref(r: u8, g: u8, b: u8) -> COLORREF {
+              COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+          }
+
+          fn colorref_to_rgb(c: COLORREF) -> (u8, u8, u8) {
+              (
+                  (c.0 & 0xFF) as u8,
+                  ((c.0 >> 8) & 0xFF) as u8,
+                  ((c.0 >> 16) & 0xFF) as u8,
+              )
+          }
+
+          /// Samples the pixel just outside each corner ONLY when needed (create / drag-end),
+          /// never during dragging or high-frequency timer ticks.
+          fn sample_corner_colors(rect: &RECT, cfg: &Config) -> [COLORREF; 4] {
+              if cfg.use_clip_region {
+                  return [COLORREF(0); 4];
+              }
+              if let Some((r, g, b)) = cfg.fixed_corner_rgb {
+                  let c = rgb_to_colorref(r, g, b);
+                  return [c; 4];
+              }
+
+              let mut colors = [rgb_to_colorref(32, 32, 32); 4];
               unsafe {
                   let hdc = GetDC(HWND::default());
                   if !hdc.0.is_null() {
                       let pts = [
-                          (rect.left - 2, rect.top - 2),     // top-left
-                          (rect.right + 1, rect.top - 2),    // top-right
-                          (rect.left - 2, rect.bottom + 1),  // bottom-left
-                          (rect.right + 1, rect.bottom + 1), // bottom-right
+                          (rect.left - 2, rect.top - 2),
+                          (rect.right + 1, rect.top - 2),
+                          (rect.left - 2, rect.bottom + 1),
+                          (rect.right + 1, rect.bottom + 1),
                       ];
                       for (idx, (x, y)) in pts.iter().enumerate() {
                           let c = GetPixel(hdc, *x, *y);
@@ -383,44 +425,50 @@ jobs:
               colors
           }
 
-          fn colorref_to_rgb(c: COLORREF) -> (u8, u8, u8) {
-              let r = (c.0 & 0xFF) as u8;
-              let g = ((c.0 >> 8) & 0xFF) as u8;
-              let b = ((c.0 >> 16) & 0xFF) as u8;
-              (r, g, b)
+          /// Computes top-left screen coordinates for the 4 tiny corner windows:
+          /// [top-left, top-right, bottom-left, bottom-right]
+          fn corner_positions(rect: &RECT, size: i32) -> [(i32, i32); 4] {
+              [
+                  (rect.left, rect.top),
+                  (rect.right - size, rect.top),
+                  (rect.left, rect.bottom - size),
+                  (rect.right - size, rect.bottom - size),
+              ]
           }
 
-          /// Signed distance function (SDF) for a rounded rectangle centered at (0, 0).
-          fn rounded_rect_sdf(px: f32, py: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
-              let qx = px.abs() - (half_w - radius);
-              let qy = py.abs() - (half_h - radius);
-              let ox = qx.max(0.0);
-              let oy = qy.max(0.0);
-              (ox * ox + oy * oy).sqrt() + qx.min(qy.max(0.0)).min(0.0) - radius
-          }
-
-          /// Renders an anti-aliased rounded corner mask + optional border into the
-          /// simulated overlay window using a 32-bit premultiplied BGRA DIB section.
-          fn render_overlay(overlay: HWND, rect: &RECT, corner_colors: [COLORREF; 4], cfg: &Config) {
-              let width = rect.right - rect.left;
-              let height = rect.bottom - rect.top;
-              if width <= 0 || height <= 0 {
-                  return;
-              }
-
-              let radius = cfg.radius.min(width as f32 * 0.5).min(height as f32 * 0.5);
-              let half_w = width as f32 * 0.5;
-              let half_h = height as f32 * 0.5;
+          /// Renders one tiny square corner bitmap (`size x size` pixels, e.g. 14x14).
+          /// `corner_idx`: 0 = TL, 1 = TR, 2 = BL, 3 = BR.
+          fn render_corner(
+              overlay: HWND,
+              pos: (i32, i32),
+              corner_idx: usize,
+              corner_color: COLORREF,
+              cfg: &Config,
+          ) {
+              let size = cfg.corner_size();
+              let radius = cfg.radius;
               let bw = cfg.border_width;
-
+              let (cr, cg, cb) = colorref_to_rgb(corner_color);
               let (br, bg, bb) = cfg.border_rgb;
               let ba_norm = cfg.border_alpha as f32 / 255.0;
+
+              // Circle center inside this corner patch
+              let cx = if corner_idx == 0 || corner_idx == 2 {
+                  radius
+              } else {
+                  size as f32 - radius
+              };
+              let cy = if corner_idx == 0 || corner_idx == 1 {
+                  radius
+              } else {
+                  size as f32 - radius
+              };
 
               let bmi = BITMAPINFO {
                   bmiHeader: BITMAPINFOHEADER {
                       biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                      biWidth: width,
-                      biHeight: -height, // top-down DIB
+                      biWidth: size,
+                      biHeight: -size,
                       biPlanes: 1,
                       biBitCount: 32,
                       biCompression: BI_RGB.0,
@@ -451,62 +499,46 @@ jobs:
                   };
 
                   let old_obj: HGDIOBJ = SelectObject(mem_dc, hbm);
-                  let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (width * height) as usize);
+                  let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (size * size) as usize);
                   pixels.fill(0);
 
-                  let r_ceil = (radius + bw + 2.0).ceil() as i32;
-                  let corner_rgb = [
-                      colorref_to_rgb(corner_colors[0]),
-                      colorref_to_rgb(corner_colors[1]),
-                      colorref_to_rgb(corner_colors[2]),
-                      colorref_to_rgb(corner_colors[3]),
-                  ];
+                  for y in 0..size {
+                      let fy = y as f32 + 0.5;
+                      for x in 0..size {
+                          let fx = x as f32 + 0.5;
 
-                  for y in 0..height {
-                      let in_top_or_bottom = y < r_ceil || y >= height - r_ceil;
-                      let py = y as f32 + 0.5 - half_h;
-
-                      for x in 0..width {
-                          let in_left_or_right = x < r_ceil || x >= width - r_ceil;
-                          let near_edge = x < 2 || x >= width - 2 || y < 2 || y >= height - 2;
-
-                          // Fast path: leave interior completely transparent
-                          if !in_top_or_bottom && !in_left_or_right {
-                              continue;
-                          }
-                          if !in_top_or_bottom && !near_edge {
-                              continue;
-                          }
-                          if !in_left_or_right && !near_edge {
+                          // Only affect the outer quadrant of the corner circle
+                          let in_quad_x = if corner_idx == 0 || corner_idx == 2 {
+                              fx <= cx
+                          } else {
+                              fx >= cx
+                          };
+                          let in_quad_y = if corner_idx == 0 || corner_idx == 1 {
+                              fy <= cy
+                          } else {
+                              fy >= cy
+                          };
+                          if !in_quad_x || !in_quad_y {
                               continue;
                           }
 
-                          let px = x as f32 + 0.5 - half_w;
-                          let d = rounded_rect_sdf(px, py, half_w - 0.5, half_h - 0.5, radius);
+                          let dx = fx - cx;
+                          let dy = fy - cy;
+                          let d = (dx * dx + dy * dy).sqrt() - radius;
 
                           let mut out_a: f32 = 0.0;
                           let mut out_r: f32 = 0.0;
                           let mut out_g: f32 = 0.0;
                           let mut out_b: f32 = 0.0;
 
-                          // 1) In Simulated Overlay mode (without --clip), paint an anti-aliased
-                          //    corner cap matching the sampled background behind that corner.
                           if !cfg.use_clip_region && d > -0.5 {
                               let cap_alpha = (d + 0.5).clamp(0.0, 1.0);
-                              let corner_idx = match (x >= width / 2, y >= height / 2) {
-                                  (false, false) => 0,
-                                  (true, false) => 1,
-                                  (false, true) => 2,
-                                  (true, true) => 3,
-                              };
-                              let (cr, cg, cb) = corner_rgb[corner_idx];
                               out_a = cap_alpha;
                               out_r = cr as f32 * cap_alpha;
                               out_g = cg as f32 * cap_alpha;
                               out_b = cb as f32 * cap_alpha;
                           }
 
-                          // 2) Draw a smooth anti-aliased border ring along the rounded edge.
                           if bw > 0.0 {
                               let dist_to_ring = (d + bw * 0.5).abs();
                               let ring_cov = (bw * 0.5 + 0.7 - dist_to_ring).clamp(0.0, 1.0);
@@ -528,19 +560,13 @@ jobs:
                               let r = out_r.round().clamp(0.0, 255.0) as u32;
                               let g = out_g.round().clamp(0.0, 255.0) as u32;
                               let b = out_b.round().clamp(0.0, 255.0) as u32;
-                              pixels[(y * width + x) as usize] = (a << 24) | (r << 16) | (g << 8) | b;
+                              pixels[(y * size + x) as usize] = (a << 24) | (r << 16) | (g << 8) | b;
                           }
                       }
                   }
 
-                  let pt_dst = POINT {
-                      x: rect.left,
-                      y: rect.top,
-                  };
-                  let sz = SIZE {
-                      cx: width,
-                      cy: height,
-                  };
+                  let pt_dst = POINT { x: pos.0, y: pos.1 };
+                  let sz = SIZE { cx: size, cy: size };
                   let pt_src = POINT { x: 0, y: 0 };
                   let blend = BLENDFUNCTION {
                       BlendOp: AC_SRC_OVER as u8,
@@ -571,7 +597,7 @@ jobs:
           fn create_overlay_window() -> Option<HWND> {
               unsafe {
                   let hinstance = GetModuleHandleW(None).ok()?;
-                  let hwnd = CreateWindowExW(
+                  CreateWindowExW(
                       WS_EX_LAYERED
                           | WS_EX_TRANSPARENT
                           | WS_EX_NOACTIVATE
@@ -589,8 +615,33 @@ jobs:
                       hinstance,
                       None,
                   )
-                  .ok()?;
-                  Some(hwnd)
+                  .ok()
+              }
+          }
+
+          fn create_four_corners() -> Option<[HWND; 4]> {
+              let mut arr = [HWND::default(); 4];
+              for i in 0..4 {
+                  match create_overlay_window() {
+                      Some(h) => arr[i] = h,
+                      None => {
+                          unsafe {
+                              for prev in &arr[..i] {
+                                  let _ = DestroyWindow(*prev);
+                              }
+                          }
+                          return None;
+                      }
+                  }
+              }
+              Some(arr)
+          }
+
+          fn destroy_four_corners(corners: [HWND; 4]) {
+              unsafe {
+                  for h in corners {
+                      let _ = DestroyWindow(h);
+                  }
               }
           }
 
@@ -604,7 +655,6 @@ jobs:
               unsafe {
                   let rgn: HRGN = CreateRoundRectRgn(0, 0, w + 1, h + 1, diam, diam);
                   if !rgn.0.is_null() {
-                      // System owns the region after SetWindowRgn succeeds
                       let _ = SetWindowRgn(target, rgn, true);
                   }
               }
@@ -618,26 +668,67 @@ jobs:
               }
           }
 
-          fn sync_z_order(target: HWND, overlay: HWND) {
+          /// Fast move + optional Z-order sync without re-rendering any bitmaps.
+          fn position_corners(target: HWND, corners: [HWND; 4], rect: &RECT, size: i32, update_z: bool) {
+              let positions = corner_positions(rect, size);
               unsafe {
-                  let insert_after = match GetWindow(target, GW_HWNDPREV) {
-                      Ok(prev) if prev == overlay => return,
-                      Ok(prev) if !prev.0.is_null() => prev,
-                      _ => HWND_TOP,
+                  let insert_after = if update_z {
+                      match GetWindow(target, GW_HWNDPREV) {
+                          Ok(prev) if !prev.0.is_null() && !corners.contains(&prev) => prev,
+                          Ok(prev) if corners.contains(&prev) => {
+                              // Already right above target; skip Z-order change
+                              for (h, (x, y)) in corners.iter().zip(positions.iter()) {
+                                  let _ = SetWindowPos(
+                                      *h,
+                                      HWND_TOP,
+                                      *x,
+                                      *y,
+                                      0,
+                                      0,
+                                      SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                                  );
+                              }
+                              return;
+                          }
+                          _ => HWND_TOP,
+                      }
+                  } else {
+                      HWND_TOP
                   };
-                  let _ = SetWindowPos(
-                      overlay,
-                      insert_after,
-                      0,
-                      0,
-                      0,
-                      0,
-                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                  );
+
+                  for (h, (x, y)) in corners.iter().zip(positions.iter()) {
+                      let flags = if update_z {
+                          SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+                      } else {
+                          SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
+                      };
+                      let _ = SetWindowPos(*h, insert_after, *x, *y, 0, 0, flags);
+                  }
               }
           }
 
-          fn update_target_window(state: &mut AppState, target: HWND) {
+          fn sync_z_only(target: HWND, corners: [HWND; 4]) {
+              unsafe {
+                  let insert_after = match GetWindow(target, GW_HWNDPREV) {
+                      Ok(prev) if corners.contains(&prev) => return,
+                      Ok(prev) if !prev.0.is_null() => prev,
+                      _ => HWND_TOP,
+                  };
+                  for h in corners {
+                      let _ = SetWindowPos(
+                          h,
+                          insert_after,
+                          0,
+                          0,
+                          0,
+                          0,
+                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                      );
+                  }
+              }
+          }
+
+          fn update_target_window(state: &mut AppState, target: HWND, resample_colors: bool) {
               let key = target.0 as isize;
 
               if !is_eligible_window(target) {
@@ -645,9 +736,7 @@ jobs:
                       if tracked.clipped {
                           clear_clip_region(target);
                       }
-                      unsafe {
-                          let _ = DestroyWindow(tracked.overlay);
-                      }
+                      destroy_four_corners(tracked.corners);
                   }
                   return;
               }
@@ -657,48 +746,64 @@ jobs:
                   None => return,
               };
 
-              let corner_colors = if state.config.use_clip_region {
-                  [COLORREF(0); 4]
-              } else {
-                  sample_corner_colors(&rect)
-              };
+              let size = state.config.corner_size();
 
               if let Some(tracked) = state.windows.get_mut(&key) {
-                  let rect_changed = tracked.last_rect != rect;
-                  let color_changed = tracked.last_corner_colors != corner_colors;
+                  let prev = tracked.last_rect;
+                  let rect_changed = prev != rect;
+                  let size_changed = (prev.right - prev.left) != (rect.right - rect.left)
+                      || (prev.bottom - prev.top) != (rect.bottom - rect.top);
 
-                  if rect_changed || color_changed {
-                      if state.config.use_clip_region && rect_changed {
-                          apply_clip_region(target, &rect, state.config.radius);
-                          tracked.clipped = true;
-                      }
-                      render_overlay(tracked.overlay, &rect, corner_colors, &state.config);
-                      tracked.last_rect = rect;
-                      tracked.last_corner_colors = corner_colors;
+                  if state.config.use_clip_region && size_changed {
+                      apply_clip_region(target, &rect, state.config.radius);
+                      tracked.clipped = true;
                   }
-                  sync_z_order(target, tracked.overlay);
-              } else if let Some(overlay) = create_overlay_window() {
+
+                  if rect_changed {
+                      position_corners(target, tracked.corners, &rect, size, true);
+                      tracked.last_rect = rect;
+                  } else {
+                      sync_z_only(target, tracked.corners);
+                  }
+
+                  if resample_colors && !state.config.use_clip_region && state.config.fixed_corner_rgb.is_none()
+                  {
+                      let new_colors = sample_corner_colors(&rect, &state.config);
+                      let positions = corner_positions(&rect, size);
+                      for i in 0..4 {
+                          if new_colors[i] != tracked.last_corner_colors[i] {
+                              render_corner(tracked.corners[i], positions[i], i, new_colors[i], &state.config);
+                              tracked.last_corner_colors[i] = new_colors[i];
+                          }
+                      }
+                  }
+              } else if let Some(corners) = create_four_corners() {
                   let mut clipped = false;
                   if state.config.use_clip_region {
                       apply_clip_region(target, &rect, state.config.radius);
                       clipped = true;
                   }
-                  render_overlay(overlay, &rect, corner_colors, &state.config);
-                  sync_z_order(target, overlay);
+
+                  let colors = sample_corner_colors(&rect, &state.config);
+                  let positions = corner_positions(&rect, size);
+                  for i in 0..4 {
+                      render_corner(corners[i], positions[i], i, colors[i], &state.config);
+                  }
+                  sync_z_only(target, corners);
 
                   state.windows.insert(
                       key,
                       TrackedWindow {
-                          overlay,
+                          corners,
                           last_rect: rect,
-                          last_corner_colors: corner_colors,
+                          last_corner_colors: colors,
                           clipped,
                       },
                   );
               }
           }
 
-          fn sync_all_windows(state: &mut AppState) {
+          fn discover_and_prune_windows(state: &mut AppState) {
               let keys: Vec<isize> = state.windows.keys().copied().collect();
               for key in keys {
                   let hwnd = HWND(key as *mut c_void);
@@ -707,9 +812,7 @@ jobs:
                           if tracked.clipped {
                               clear_clip_region(hwnd);
                           }
-                          unsafe {
-                              let _ = DestroyWindow(tracked.overlay);
-                          }
+                          destroy_four_corners(tracked.corners);
                       }
                   }
               }
@@ -726,8 +829,9 @@ jobs:
               }
 
               for hwnd in found {
-                  if is_eligible_window(hwnd) {
-                      update_target_window(state, hwnd);
+                  let key = hwnd.0 as isize;
+                  if !state.windows.contains_key(&key) && is_eligible_window(hwnd) {
+                      update_target_window(state, hwnd, true);
                   }
               }
           }
@@ -754,12 +858,18 @@ jobs:
                                   if tracked.clipped {
                                       clear_clip_region(hwnd);
                                   }
-                                  let _ = DestroyWindow(tracked.overlay);
+                                  destroy_four_corners(tracked.corners);
                               }
                           }
-                          _ => {
-                              update_target_window(state, hwnd);
+                          // Only resample backdrop corner colors AFTER a move/resize ends
+                          EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND | EVENT_OBJECT_SHOW => {
+                              update_target_window(state, hwnd, true);
                           }
+                          // During active drag/location change: fast reposition ONLY (zero GetPixel, zero redraw)
+                          EVENT_OBJECT_LOCATIONCHANGE | EVENT_SYSTEM_FOREGROUND => {
+                              update_target_window(state, hwnd, false);
+                          }
+                          _ => {}
                       }
                   }
               }
@@ -781,10 +891,10 @@ jobs:
               lparam: LPARAM,
           ) -> LRESULT {
               match msg {
-                  WM_TIMER if wparam.0 == TIMER_SYNC_ID => {
+                  WM_TIMER if wparam.0 == TIMER_CLEANUP_ID => {
                       if let Ok(mut guard) = APP_STATE.lock() {
                           if let Some(state) = guard.as_mut() {
-                              sync_all_windows(state);
+                              discover_and_prune_windows(state);
                           }
                       }
                       LRESULT(0)
@@ -814,9 +924,7 @@ jobs:
                           if tracked.clipped {
                               clear_clip_region(target);
                           }
-                          unsafe {
-                              let _ = DestroyWindow(tracked.overlay);
-                          }
+                          destroy_four_corners(tracked.corners);
                       }
                   }
               }
@@ -825,13 +933,15 @@ jobs:
           fn main() {
               let config = parse_args();
               println!(
-                  "Starting Windows 10 Rounded Corners (radius={}px, border={}px, mode={})",
+                  "Starting Windows 10 Rounded Corners (radius={}px, border={}px, corner_patch={}x{}px, mode={})",
                   config.radius,
                   config.border_width,
+                  config.corner_size(),
+                  config.corner_size(),
                   if config.use_clip_region {
-                      "hybrid clip + simulated border"
+                      "hybrid clip + corner overlays"
                   } else {
-                      "simulated layered overlay"
+                      "4-corner simulated overlays"
                   }
               );
               println!("Press Ctrl+C to restore windows and exit.");
@@ -916,6 +1026,15 @@ jobs:
                           hook_flags,
                       ),
                       SetWinEventHook(
+                          EVENT_SYSTEM_MOVESIZEEND,
+                          EVENT_SYSTEM_MOVESIZEEND,
+                          None,
+                          Some(win_event_proc),
+                          0,
+                          0,
+                          hook_flags,
+                      ),
+                      SetWinEventHook(
                           EVENT_SYSTEM_MINIMIZESTART,
                           EVENT_SYSTEM_MINIMIZEEND,
                           None,
@@ -935,23 +1054,17 @@ jobs:
                           main_hwnd,
                       });
                       if let Some(state) = guard.as_mut() {
-                          sync_all_windows(state);
+                          discover_and_prune_windows(state);
                       }
                   }
 
-                  SetTimer(main_hwnd, TIMER_SYNC_ID, TIMER_SYNC_MS, None);
+                  SetTimer(main_hwnd, TIMER_CLEANUP_ID, TIMER_CLEANUP_MS, None);
 
+                  // Blocking message loop = 0% idle CPU usage
                   let mut msg = MSG::default();
-                  while RUNNING.load(Ordering::SeqCst) {
-                      while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                          if msg.message == WM_QUIT {
-                              RUNNING.store(false, Ordering::SeqCst);
-                              break;
-                          }
-                          let _ = TranslateMessage(&msg);
-                          DispatchMessageW(&msg);
-                      }
-                      std::thread::sleep(std::time::Duration::from_millis(8));
+                  while RUNNING.load(Ordering::SeqCst) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                      let _ = TranslateMessage(&msg);
+                      DispatchMessageW(&msg);
                   }
               }
 
