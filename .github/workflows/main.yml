@@ -21,6 +21,14 @@ jobs:
           edition = "2021"
           description = "Gives Windows 10 top-level windows smooth rounded corners using simulated click-through layered overlay windows."
 
+          [[bin]]
+          name = "win10-rounded-corners-start"
+          path = "src/main.rs"
+
+          [[bin]]
+          name = "win10-rounded-corners-stop"
+          path = "src/stop.rs"
+
           [dependencies]
           windows = { version = "0.58", features = [
               "Win32_Foundation",
@@ -42,36 +50,27 @@ jobs:
           @'
           # Windows 10 Rounded Corners (Rust)
 
-          A lightweight Win32 utility written in Rust that gives Windows 10 top-level windows smooth, anti-aliased rounded corners using **simulated click-through overlay windows** (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP`).
+          Builds two silent background executables for Windows 10:
+          - `win10-rounded-corners-start.exe` — starts rounding eligible windows using 4 lightweight simulated corner overlays (`SWP_ASYNCWINDOWPOS`, single-instance guard, system tray icon).
+          - `win10-rounded-corners-stop.exe` — cleanly stops the running instance, removes all overlays, and restores any `--clip` window regions.
 
-          ## How it works
-
-          1. Tracks visible, non-maximized, non-fullscreen top-level windows via `SetWinEventHook` and `EnumWindows`.
-          2. Creates a matching click-through layered overlay window for each tracked window, positioned directly above it in the Z-order.
-          3. Renders smooth, anti-aliased rounded corners and an optional border using a 32-bit premultiplied BGRA DIB section (`UpdateLayeredWindow`).
-          4. On exit (`Ctrl+C`), removes all event hooks, destroys every simulated overlay window, and restores any clipped window regions.
-
-          ## Build & Run (Windows 10)
+          ## Build (Windows 10)
 
           ```powershell
           cargo build --release
-          .\target\release\win10-rounded-corners.exe
           ```
 
-          ### Options
+          Outputs:
+          - `target\release\win10-rounded-corners-start.exe`
+          - `target\release\win10-rounded-corners-stop.exe`
 
-          ```powershell
-          # Custom corner radius and border opacity
-          .\target\release\win10-rounded-corners.exe --radius 12 --border-width 1.0 --border-alpha 110
+          ## Options (for start exe)
 
-          # Hybrid mode: clip the real window with SetWindowRgn and draw an anti-aliased simulated border on top
-          .\target\release\win10-rounded-corners.exe --radius 10 --clip
-          ```
-
-          ## Notes
-
-          - **Simulated overlay mode (default):** Leaves target windows untouched and samples the screen color just outside each corner to blend square corners away smoothly. Best over solid or mostly uniform wallpapers/windows.
-          - **Hybrid `--clip` mode:** Uses `CreateRoundRectRgn` + `SetWindowRgn` to physically remove the square corners on the real window (so busy wallpapers show cleanly through), while the simulated layered window draws a smooth anti-aliased border to hide jagged clipping edges.
+          - `--radius, -r <px>` (default: `10`)
+          - `--border-width, -w <px>` (default: `1.0`)
+          - `--border-alpha, -a <0-255>` (default: `115`)
+          - `--corner-color <R,G,B>` (fixed color; disables `GetPixel`)
+          - `--clip` (hybrid `SetWindowRgn` + smooth corner border overlays)
           '@ | Set-Content -Path "README.md" -Encoding UTF8
 
           @'
@@ -122,7 +121,7 @@ jobs:
           };
           use windows::Win32::UI::WindowsAndMessaging::{
               AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-              DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+              DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
               GetWindow, GetWindowLongW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadIconW,
               PostMessageW,
               PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos,
@@ -130,7 +129,7 @@ jobs:
               UpdateLayeredWindow, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
               EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
               EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
-              HWND_TOP, HWND_TOPMOST, MSG, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+              HWND_TOP, HWND_TOPMOST, MSG, OBJID_WINDOW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
               SWP_SHOWWINDOW, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, IDI_APPLICATION,
               MF_STRING, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
               WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
@@ -638,39 +637,16 @@ jobs:
               }
           }
 
-          fn create_overlay_window(owner: HWND) -> Option<HWND> {
+          fn create_overlay_window() -> Option<HWND> {
               unsafe {
                   let hinstance = GetModuleHandleW(None).ok()?;
-                  let ex_style = WS_EX_LAYERED
-                      | WS_EX_TRANSPARENT
-                      | WS_EX_NOACTIVATE
-                      | WS_EX_TOOLWINDOW
-                      | WS_EX_NOREDIRECTIONBITMAP;
-
-                  // Create as an owned popup so Windows ALWAYS keeps the corner above
-                  // `owner` when the title bar is clicked or activated.
-                  if !owner.0.is_null() {
-                      if let Ok(hwnd) = CreateWindowExW(
-                          ex_style,
-                          OVERLAY_CLASS_NAME,
-                          w!(""),
-                          WS_POPUP,
-                          0,
-                          0,
-                          0,
-                          0,
-                          owner,
-                          None,
-                          hinstance,
-                          None,
-                      ) {
-                          return Some(hwnd);
-                      }
-                  }
-
-                  // Fallback to unowned overlay if UIPI blocks cross-privilege ownership.
+                  // Unowned popup avoids cross-process AttachThreadInput lag in Win32.
                   CreateWindowExW(
-                      ex_style,
+                      WS_EX_LAYERED
+                          | WS_EX_TRANSPARENT
+                          | WS_EX_NOACTIVATE
+                          | WS_EX_TOOLWINDOW
+                          | WS_EX_NOREDIRECTIONBITMAP,
                       OVERLAY_CLASS_NAME,
                       w!(""),
                       WS_POPUP,
@@ -687,10 +663,10 @@ jobs:
               }
           }
 
-          fn create_four_corners(owner: HWND) -> Option<[HWND; 4]> {
+          fn create_four_corners() -> Option<[HWND; 4]> {
               let mut arr = [HWND::default(); 4];
               for i in 0..4 {
-                  match create_overlay_window(owner) {
+                  match create_overlay_window() {
                       Some(h) => arr[i] = h,
                       None => {
                           unsafe {
@@ -791,52 +767,44 @@ jobs:
               }
           }
 
-          /// Fast move + deterministic Z-order sync without re-rendering any bitmaps.
-          fn position_corners(target: HWND, corners: [HWND; 4], rect: &RECT, size: i32, update_z: bool) {
+          /// Ultra-fast, non-blocking move during drag (never touches Z-order!).
+          fn move_corners_fast(corners: [HWND; 4], rect: &RECT, size: i32) {
               let positions = corner_positions(rect, size);
-              let need_z = update_z && !corners_are_above_target(target, corners);
               unsafe {
-                  let mut after = if need_z {
-                      z_insert_after(target, corners)
-                  } else {
-                      HWND_TOP
-                  };
                   for (h, (x, y)) in corners.iter().zip(positions.iter()) {
-                      let flags = if need_z {
-                          SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
-                      } else {
-                          SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
-                      };
-                      let _ = SetWindowPos(*h, after, *x, *y, 0, 0, flags);
-                      if need_z {
-                          after = *h;
-                      }
+                      let _ = SetWindowPos(
+                          *h,
+                          HWND_TOP,
+                          *x,
+                          *y,
+                          0,
+                          0,
+                          SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                      );
                   }
               }
           }
 
-          fn sync_z_only(target: HWND, corners: [HWND; 4]) {
-              if corners_are_above_target(target, corners) {
+          /// Restacks all 4 corners contiguously above `target` (called only on focus/show/timer).
+          fn sync_z_only(target: HWND, corners: [HWND; 4], show: bool) {
+              if !show && corners_are_above_target(target, corners) {
                   return;
               }
               unsafe {
                   let mut after = z_insert_after(target, corners);
+                  let flags = if show {
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS
+                  } else {
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+                  };
                   for h in corners {
-                      let _ = SetWindowPos(
-                          h,
-                          after,
-                          0,
-                          0,
-                          0,
-                          0,
-                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                      );
+                      let _ = SetWindowPos(h, after, 0, 0, 0, 0, flags);
                       after = h;
                   }
               }
           }
 
-          fn update_target_window(state: &mut AppState, target: HWND, resample_colors: bool) {
+          fn update_target_window(state: &mut AppState, target: HWND, resample_colors: bool, sync_z: bool) {
               let key = target.0 as isize;
 
               if !is_eligible_window(target) {
@@ -868,10 +836,11 @@ jobs:
                   }
 
                   if rect_changed {
-                      position_corners(target, tracked.corners, &rect, size, true);
+                      move_corners_fast(tracked.corners, &rect, size);
                       tracked.last_rect = rect;
-                  } else {
-                      sync_z_only(target, tracked.corners);
+                  }
+                  if sync_z {
+                      sync_z_only(target, tracked.corners, false);
                   }
 
                   if resample_colors && !state.config.use_clip_region && state.config.fixed_corner_rgb.is_none()
@@ -885,7 +854,7 @@ jobs:
                           }
                       }
                   }
-              } else if let Some(corners) = create_four_corners(target) {
+              } else if let Some(corners) = create_four_corners() {
                   let mut clipped = false;
                   if state.config.use_clip_region {
                       apply_clip_region(target, &rect, state.config.radius);
@@ -897,7 +866,7 @@ jobs:
                   for i in 0..4 {
                       render_corner(corners[i], positions[i], i, colors[i], &state.config);
                   }
-                  sync_z_only(target, corners);
+                  sync_z_only(target, corners, true);
 
                   state.windows.insert(
                       key,
@@ -939,14 +908,14 @@ jobs:
               for hwnd in found {
                   let key = hwnd.0 as isize;
                   if !state.windows.contains_key(&key) && is_eligible_window(hwnd) {
-                      update_target_window(state, hwnd, true);
+                      update_target_window(state, hwnd, true, true);
                   }
               }
 
               // Keep foreground window's corners pinned right above it
               let fg = unsafe { GetForegroundWindow() };
               if let Some(tracked) = state.windows.get(&(fg.0 as isize)) {
-                  sync_z_only(fg, tracked.corners);
+                  sync_z_only(fg, tracked.corners, false);
               }
           }
 
@@ -977,11 +946,15 @@ jobs:
                           }
                           // Only resample backdrop corner colors AFTER a move/resize ends
                           EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND | EVENT_OBJECT_SHOW => {
-                              update_target_window(state, hwnd, true);
+                              update_target_window(state, hwnd, true, true);
                           }
-                          // During active drag/location change: fast reposition ONLY (zero GetPixel, zero redraw)
-                          EVENT_OBJECT_LOCATIONCHANGE | EVENT_SYSTEM_FOREGROUND => {
-                              update_target_window(state, hwnd, false);
+                          // Focus changed (e.g. title bar clicked): restack Z-order cleanly
+                          EVENT_SYSTEM_FOREGROUND => {
+                              update_target_window(state, hwnd, false, true);
+                          }
+                          // During active drag: fast async move ONLY (zero Z-order thrash, zero GetPixel, zero redraw)
+                          EVENT_OBJECT_LOCATIONCHANGE => {
+                              update_target_window(state, hwnd, false, false);
                           }
                           _ => {}
                       }
@@ -1027,6 +1000,7 @@ jobs:
                       LRESULT(0)
                   }
                   WM_CLOSE => {
+                      RUNNING.store(false, Ordering::SeqCst);
                       remove_tray_icon(hwnd);
                       let _ = DestroyWindow(hwnd);
                       LRESULT(0)
@@ -1089,6 +1063,12 @@ jobs:
                   RegisterClassExW(&overlay_class);
 
                   let host_class_name = w!("Win10RoundedCornerHostClass");
+                  // Single-instance guard: exit quietly if already running in the background.
+                  if let Ok(existing) = FindWindowW(host_class_name, None) {
+                      if !existing.0.is_null() {
+                          return;
+                      }
+                  }
                   let host_class = WNDCLASSEXW {
                       cbSize: size_of::<WNDCLASSEXW>() as u32,
                       lpfnWndProc: Some(host_wnd_proc),
@@ -1201,15 +1181,39 @@ jobs:
           }
           '@ | Set-Content -Path "src/main.rs" -Encoding UTF8
 
+          @'
+          //! Silent stopper executable for win10-rounded-corners-start.exe.
+          //! Finds the hidden host window and sends WM_CLOSE so all overlays are
+          //! destroyed and any clipped windows are restored cleanly.
+
+          #![windows_subsystem = "windows"]
+
+          use windows::core::w;
+          use windows::Win32::Foundation::{LPARAM, WPARAM};
+          use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+
+          fn main() {
+              unsafe {
+                  if let Ok(hwnd) = FindWindowW(w!("Win10RoundedCornerHostClass"), None) {
+                      if !hwnd.0.is_null() {
+                          let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                      }
+                  }
+              }
+          }
+          '@ | Set-Content -Path "src/stop.rs" -Encoding UTF8
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build release executable
+      - name: Build release executables
         run: cargo build --release
 
-      - name: Upload Windows executable artifact
+      - name: Upload Windows executables artifact
         uses: actions/upload-artifact@v4
         with:
-          name: win10-rounded-corners-exe
-          path: target/release/win10-rounded-corners.exe
+          name: win10-rounded-corners-exes
+          path: |
+            target/release/win10-rounded-corners-start.exe
+            target/release/win10-rounded-corners-stop.exe
           if-no-files-found: error
