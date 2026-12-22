@@ -26,10 +26,10 @@ jobs:
               "Win32_Foundation",
               "Win32_Graphics_Dwm",
               "Win32_Graphics_Gdi",
-              "Win32_System_Console",
               "Win32_System_LibraryLoader",
               "Win32_UI_Accessibility",
               "Win32_UI_HiDpi",
+              "Win32_UI_Shell",
               "Win32_UI_WindowsAndMessaging",
           ] }
 
@@ -91,7 +91,7 @@ jobs:
           //! Usage:
           //!   win10-rounded-corners.exe [--radius 10] [--clip] [--border-width 1.0] [--border-alpha 115] [--corner-color R,G,B]
 
-          #![windows_subsystem = "console"]
+          #![windows_subsystem = "windows"]
 
           use std::collections::HashMap;
           use std::ffi::c_void;
@@ -112,28 +112,37 @@ jobs:
               AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
               DIB_RGB_COLORS, HGDIOBJ, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST,
           };
-          use windows::Win32::System::Console::SetConsoleCtrlHandler;
+          use windows::Win32::UI::Shell::{
+              Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+          };
           use windows::Win32::System::LibraryLoader::GetModuleHandleW;
           use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
           use windows::Win32::UI::HiDpi::{
               SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
           };
           use windows::Win32::UI::WindowsAndMessaging::{
-              CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetClassNameW,
-              GetMessageW, GetWindow, GetWindowLongW, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-              PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer, SetWindowPos, TranslateMessage,
+              AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+              DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW,
+              GetWindow, GetWindowLongW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, LoadIconW,
+              PostMessageW,
+              PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowPos,
+              TrackPopupMenu, TranslateMessage,
               UpdateLayeredWindow, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
               EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
               EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV,
-              HWND_TOP, MSG, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-              SWP_SHOWWINDOW, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE,
-              WM_DESTROY, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-              WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+              HWND_TOP, HWND_TOPMOST, MSG, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+              SWP_SHOWWINDOW, ULW_ALPHA, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, IDI_APPLICATION,
+              MF_STRING, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+              WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+              WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
           };
 
           const OVERLAY_CLASS_NAME: PCWSTR = w!("Win10RoundedCornerOverlayClass");
           const TIMER_CLEANUP_ID: usize = 1;
           const TIMER_CLEANUP_MS: u32 = 500; // Lightweight discovery/pruning timer only
+          const WM_TRAYICON: u32 = WM_APP + 1;
+          const TRAY_ICON_ID: u32 = 1;
+          const IDM_EXIT: usize = 1001;
 
           static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -255,16 +264,51 @@ jobs:
               cfg
           }
 
-          unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> BOOL {
-              RUNNING.store(false, Ordering::SeqCst);
-              if let Ok(guard) = APP_STATE.lock() {
-                  if let Some(state) = guard.as_ref() {
-                      if !state.main_hwnd.0.is_null() {
-                          let _ = PostMessageW(state.main_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-                      }
+          unsafe fn add_tray_icon(hwnd: HWND) {
+              let mut nid = NOTIFYICONDATAW {
+                  cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                  hWnd: hwnd,
+                  uID: TRAY_ICON_ID,
+                  uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                  uCallbackMessage: WM_TRAYICON,
+                  hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+                  ..Default::default()
+              };
+              let tip = "Windows 10 Rounded Corners";
+              for (i, ch) in tip.encode_utf16().take(127).enumerate() {
+                  nid.szTip[i] = ch;
+              }
+              let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+          }
+
+          unsafe fn remove_tray_icon(hwnd: HWND) {
+              let nid = NOTIFYICONDATAW {
+                  cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                  hWnd: hwnd,
+                  uID: TRAY_ICON_ID,
+                  ..Default::default()
+              };
+              let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+          }
+
+          unsafe fn show_tray_menu(hwnd: HWND) {
+              let mut pt = POINT::default();
+              if GetCursorPos(&mut pt).is_ok() {
+                  if let Ok(menu) = CreatePopupMenu() {
+                      let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit & Restore Windows"));
+                      let _ = SetForegroundWindow(hwnd);
+                      let _ = TrackPopupMenu(
+                          menu,
+                          TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                          pt.x,
+                          pt.y,
+                          0,
+                          hwnd,
+                          None,
+                      );
+                      let _ = DestroyMenu(menu);
                   }
               }
-              BOOL(1)
           }
 
           fn get_window_class(hwnd: HWND) -> String {
@@ -594,15 +638,39 @@ jobs:
               }
           }
 
-          fn create_overlay_window() -> Option<HWND> {
+          fn create_overlay_window(owner: HWND) -> Option<HWND> {
               unsafe {
                   let hinstance = GetModuleHandleW(None).ok()?;
+                  let ex_style = WS_EX_LAYERED
+                      | WS_EX_TRANSPARENT
+                      | WS_EX_NOACTIVATE
+                      | WS_EX_TOOLWINDOW
+                      | WS_EX_NOREDIRECTIONBITMAP;
+
+                  // Create as an owned popup so Windows ALWAYS keeps the corner above
+                  // `owner` when the title bar is clicked or activated.
+                  if !owner.0.is_null() {
+                      if let Ok(hwnd) = CreateWindowExW(
+                          ex_style,
+                          OVERLAY_CLASS_NAME,
+                          w!(""),
+                          WS_POPUP,
+                          0,
+                          0,
+                          0,
+                          0,
+                          owner,
+                          None,
+                          hinstance,
+                          None,
+                      ) {
+                          return Some(hwnd);
+                      }
+                  }
+
+                  // Fallback to unowned overlay if UIPI blocks cross-privilege ownership.
                   CreateWindowExW(
-                      WS_EX_LAYERED
-                          | WS_EX_TRANSPARENT
-                          | WS_EX_NOACTIVATE
-                          | WS_EX_TOOLWINDOW
-                          | WS_EX_NOREDIRECTIONBITMAP,
+                      ex_style,
                       OVERLAY_CLASS_NAME,
                       w!(""),
                       WS_POPUP,
@@ -619,10 +687,10 @@ jobs:
               }
           }
 
-          fn create_four_corners() -> Option<[HWND; 4]> {
+          fn create_four_corners(owner: HWND) -> Option<[HWND; 4]> {
               let mut arr = [HWND::default(); 4];
               for i in 0..4 {
-                  match create_overlay_window() {
+                  match create_overlay_window(owner) {
                       Some(h) => arr[i] = h,
                       None => {
                           unsafe {
@@ -668,62 +736,102 @@ jobs:
               }
           }
 
-          /// Fast move + optional Z-order sync without re-rendering any bitmaps.
+          fn corners_are_above_target(target: HWND, corners: [HWND; 4]) -> bool {
+              unsafe {
+                  let mut cursor = target;
+                  let mut seen = 0usize;
+                  for _ in 0..8 {
+                      match GetWindow(cursor, GW_HWNDPREV) {
+                          Ok(prev) if !prev.0.is_null() => {
+                              if corners.contains(&prev) {
+                                  seen += 1;
+                                  if seen == 4 {
+                                      return true;
+                                  }
+                              } else {
+                                  return false;
+                              }
+                              cursor = prev;
+                          }
+                          _ => return false,
+                      }
+                  }
+                  false
+              }
+          }
+
+          fn z_insert_after(target: HWND, corners: [HWND; 4]) -> HWND {
+              unsafe {
+                  let target_ex = GetWindowLongW(target, GWL_EXSTYLE) as u32;
+                  let is_topmost = (target_ex & WS_EX_TOPMOST.0) != 0;
+                  let is_fg = GetForegroundWindow() == target;
+
+                  if is_fg {
+                      return if is_topmost { HWND_TOPMOST } else { HWND_TOP };
+                  }
+
+                  let mut cursor = target;
+                  for _ in 0..8 {
+                      match GetWindow(cursor, GW_HWNDPREV) {
+                          Ok(prev) if !prev.0.is_null() && corners.contains(&prev) => {
+                              cursor = prev;
+                          }
+                          Ok(prev) if !prev.0.is_null() => {
+                              let prev_ex = GetWindowLongW(prev, GWL_EXSTYLE) as u32;
+                              let prev_topmost = (prev_ex & WS_EX_TOPMOST.0) != 0;
+                              if prev_topmost && !is_topmost {
+                                  return HWND_TOP;
+                              }
+                              return prev;
+                          }
+                          _ => return if is_topmost { HWND_TOPMOST } else { HWND_TOP },
+                      }
+                  }
+                  if is_topmost { HWND_TOPMOST } else { HWND_TOP }
+              }
+          }
+
+          /// Fast move + deterministic Z-order sync without re-rendering any bitmaps.
           fn position_corners(target: HWND, corners: [HWND; 4], rect: &RECT, size: i32, update_z: bool) {
               let positions = corner_positions(rect, size);
+              let need_z = update_z && !corners_are_above_target(target, corners);
               unsafe {
-                  let insert_after = if update_z {
-                      match GetWindow(target, GW_HWNDPREV) {
-                          Ok(prev) if !prev.0.is_null() && !corners.contains(&prev) => prev,
-                          Ok(prev) if corners.contains(&prev) => {
-                              // Already right above target; skip Z-order change
-                              for (h, (x, y)) in corners.iter().zip(positions.iter()) {
-                                  let _ = SetWindowPos(
-                                      *h,
-                                      HWND_TOP,
-                                      *x,
-                                      *y,
-                                      0,
-                                      0,
-                                      SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                                  );
-                              }
-                              return;
-                          }
-                          _ => HWND_TOP,
-                      }
+                  let mut after = if need_z {
+                      z_insert_after(target, corners)
                   } else {
                       HWND_TOP
                   };
-
                   for (h, (x, y)) in corners.iter().zip(positions.iter()) {
-                      let flags = if update_z {
+                      let flags = if need_z {
                           SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
                       } else {
                           SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER
                       };
-                      let _ = SetWindowPos(*h, insert_after, *x, *y, 0, 0, flags);
+                      let _ = SetWindowPos(*h, after, *x, *y, 0, 0, flags);
+                      if need_z {
+                          after = *h;
+                      }
                   }
               }
           }
 
           fn sync_z_only(target: HWND, corners: [HWND; 4]) {
+              if corners_are_above_target(target, corners) {
+                  return;
+              }
               unsafe {
-                  let insert_after = match GetWindow(target, GW_HWNDPREV) {
-                      Ok(prev) if corners.contains(&prev) => return,
-                      Ok(prev) if !prev.0.is_null() => prev,
-                      _ => HWND_TOP,
-                  };
+                  let mut after = z_insert_after(target, corners);
                   for h in corners {
                       let _ = SetWindowPos(
                           h,
-                          insert_after,
+                          after,
                           0,
                           0,
                           0,
                           0,
                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                       );
+                      after = h;
                   }
               }
           }
@@ -777,7 +885,7 @@ jobs:
                           }
                       }
                   }
-              } else if let Some(corners) = create_four_corners() {
+              } else if let Some(corners) = create_four_corners(target) {
                   let mut clipped = false;
                   if state.config.use_clip_region {
                       apply_clip_region(target, &rect, state.config.radius);
@@ -833,6 +941,12 @@ jobs:
                   if !state.windows.contains_key(&key) && is_eligible_window(hwnd) {
                       update_target_window(state, hwnd, true);
                   }
+              }
+
+              // Keep foreground window's corners pinned right above it
+              let fg = unsafe { GetForegroundWindow() };
+              if let Some(tracked) = state.windows.get(&(fg.0 as isize)) {
+                  sync_z_only(fg, tracked.corners);
               }
           }
 
@@ -899,7 +1013,21 @@ jobs:
                       }
                       LRESULT(0)
                   }
+                  WM_TRAYICON => {
+                      if lparam.0 as u32 == WM_RBUTTONUP {
+                          show_tray_menu(hwnd);
+                      }
+                      LRESULT(0)
+                  }
+                  WM_COMMAND => {
+                      if (wparam.0 & 0xFFFF) == IDM_EXIT {
+                          RUNNING.store(false, Ordering::SeqCst);
+                          let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                      }
+                      LRESULT(0)
+                  }
                   WM_CLOSE => {
+                      remove_tray_icon(hwnd);
                       let _ = DestroyWindow(hwnd);
                       LRESULT(0)
                   }
@@ -948,7 +1076,6 @@ jobs:
 
               unsafe {
                   let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-                  let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
 
                   let hinstance = GetModuleHandleW(None).expect("Failed to get module handle");
 
@@ -1058,6 +1185,7 @@ jobs:
                       }
                   }
 
+                  add_tray_icon(main_hwnd);
                   SetTimer(main_hwnd, TIMER_CLEANUP_ID, TIMER_CLEANUP_MS, None);
 
                   // Blocking message loop = 0% idle CPU usage
